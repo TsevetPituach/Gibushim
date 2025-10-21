@@ -9,6 +9,7 @@ from typing import Optional
 from .io_utils import iter_raw_rows
 from .sql_generator import OnConflictMode, generate_insert_statements
 from .transformer import iter_assessment_rows
+from .db_utils import DatabaseConfig, execute_sql_file, test_connection
 
 
 def _build_logger(verbose: bool) -> logging.Logger:
@@ -33,11 +34,10 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         )
     )
 
-    parser.add_argument("--input", required=True, help="Path to input .csv or .xlsx")
-    parser.add_argument("--output", required=True, help="Path to output .sql file")
+    parser.add_argument("--input", help="Path to input .csv or .xlsx")
+    parser.add_argument("--output", help="Path to output .sql file")
     parser.add_argument(
         "--table",
-        required=True,
         help="Target table, e.g., public.assessments",
     )
     parser.add_argument(
@@ -68,6 +68,24 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
+    
+    # Database connection arguments
+    db_group = parser.add_argument_group("Database Upload Options")
+    db_group.add_argument("--upload-to-db", action="store_true", 
+                         help="Upload generated SQL to PostgreSQL database")
+    db_group.add_argument("--db-host", default="localhost", 
+                         help="Database host (default: localhost)")
+    db_group.add_argument("--db-port", type=int, default=5432, 
+                         help="Database port (default: 5432)")
+    db_group.add_argument("--db-name", default="etl_test", 
+                         help="Database name (default: etl_test)")
+    db_group.add_argument("--db-user", default="royzolty", 
+                         help="Database user (default: royzolty)")
+    db_group.add_argument("--db-password", default="", 
+                         help="Database password (default: empty)")
+    db_group.add_argument("--test-connection", action="store_true", 
+                         help="Test database connection and exit")
+    
     parser.add_argument("--version", action="version", version="etl-sql 1.0.0")
     return parser.parse_args(argv)
 
@@ -75,6 +93,33 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[list[str]] = None) -> int:
     args = _parse_args(argv)
     logger = _build_logger(args.verbose)
+
+    # Handle test connection option
+    if args.test_connection:
+        db_config = DatabaseConfig(
+            host=args.db_host,
+            port=args.db_port,
+            database=args.db_name,
+            user=args.db_user,
+            password=args.db_password
+        )
+        if test_connection(db_config, logger):
+            logger.info("Database connection test successful!")
+            return 0
+        else:
+            logger.error("Database connection test failed!")
+            return 1
+
+    # Validate required arguments for normal operation
+    if not args.input:
+        logger.error("--input is required")
+        return 2
+    if not args.output:
+        logger.error("--output is required")
+        return 2
+    if not args.table:
+        logger.error("--table is required")
+        return 2
 
     input_path = Path(args.input)
     output_path = Path(args.output)
@@ -106,6 +151,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f.write("\n")
                 out_count += 1
         logger.info("Wrote %d INSERT statement(s) to %s", out_count, output_path)
+        
+        # Upload to database if requested
+        if args.upload_to_db:
+            db_config = DatabaseConfig(
+                host=args.db_host,
+                port=args.db_port,
+                database=args.db_name,
+                user=args.db_user,
+                password=args.db_password
+            )
+            
+            logger.info("Uploading data to database...")
+            if execute_sql_file(output_path, db_config, logger):
+                logger.info("Data successfully uploaded to database!")
+            else:
+                logger.error("Failed to upload data to database!")
+                return 1
+        
         return 0
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed: %s", exc)

@@ -104,14 +104,19 @@ def iter_raw_rows(path: Path, sheet: Optional[str], logger: logging.Logger) -> I
     """Yield RawRow from CSV or XLSX file.
 
     - For CSV: UTF-8 (or UTF-8-SIG). Validates minimum columns.
-    - For XLSX: Uses openpyxl; `sheet` can select by name; otherwise active sheet.
+    - For XLSX: Uses openpyxl; `sheet` can select by name; otherwise processes ALL sheets.
     - Skips header row if it looks like Excel letter header.
     """
     suffix = path.suffix.lower()
     if suffix == ".csv":
         yield from _iter_raw_rows_csv(path, logger)
     elif suffix in {".xlsx"}:
-        yield from _iter_raw_rows_xlsx(path, sheet, logger)
+        if sheet:
+            # Process specific sheet
+            yield from _iter_raw_rows_xlsx(path, sheet, logger)
+        else:
+            # Process ALL sheets
+            yield from _iter_raw_rows_xlsx_all_sheets(path, logger)
     else:
         raise ValueError(f"Unsupported input type: {path.suffix}. Use .csv or .xlsx")
 
@@ -177,4 +182,55 @@ def _iter_raw_rows_xlsx(path: Path, sheet: Optional[str], logger: logging.Logger
     for row in rows_iter:
         cells = [_normalize_cell(v) for v in list(row or [])]
         yield _row_to_raw(cells)
+
+
+def _iter_raw_rows_xlsx_all_sheets(path: Path, logger: logging.Logger) -> Iterator[RawRow]:
+    """Process ALL sheets in an XLSX file."""
+    try:
+        from openpyxl import load_workbook  # type: ignore
+    except Exception as exc:  # pragma: no cover - import-only path
+        raise RuntimeError(
+            "openpyxl is required to read .xlsx files. Install with `pip install openpyxl`."
+        ) from exc
+
+    wb = load_workbook(filename=str(path), read_only=True, data_only=True)
+    
+    logger.info("Processing %d sheets in Excel file: %s", len(wb.sheetnames), path)
+    
+    for sheet_name in wb.sheetnames:
+        logger.info("Processing sheet: %s", sheet_name)
+        ws = wb[sheet_name]
+        
+        # Using iter_rows to avoid loading entire sheet in memory
+        # Prepare check for header with first row
+        rows_iter = ws.iter_rows(values_only=True)
+        try:
+            first = next(rows_iter)
+        except StopIteration:
+            logger.info("Sheet '%s' is empty, skipping", sheet_name)
+            continue
+
+        first_list: List[Optional[str]] = [_normalize_cell(v) for v in list(first or [])]
+        
+        # Check if this sheet has enough columns
+        if len(first_list) <= MAX_REQUIRED_INDEX:
+            logger.warning("Sheet '%s' has insufficient columns (%d), skipping", sheet_name, len(first_list))
+            continue
+            
+        if _looks_like_letter_header(first_list):
+            logger.debug("Detected letter header in sheet '%s'; skipping header row.", sheet_name)
+        else:
+            yield _row_to_raw(first_list)
+
+        row_count = 0
+        for row in rows_iter:
+            cells = [_normalize_cell(v) for v in list(row or [])]
+            if not cells:  # Skip empty rows
+                continue
+            yield _row_to_raw(cells)
+            row_count += 1
+            
+        logger.info("Processed %d rows from sheet '%s'", row_count, sheet_name)
+    
+    wb.close()
 
